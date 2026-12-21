@@ -465,6 +465,30 @@ def catalog_machines() -> list:
     return data if isinstance(data, list) else []
 
 
+def resolve_remote_socket(ssh_target: str, remote_socket: str) -> str:
+    """Expand a leading ~/ against the peer's home directory.
+
+    sshd does not expand ~ in stream-local forwarding targets, so the
+    default ~/.config/herdr/herdr.sock must become an absolute path
+    before it is handed to ssh -L. Resolution failure keeps the
+    original value; the supervisor health answer will say so.
+    """
+    if not (remote_socket == "~" or remote_socket.startswith("~/")):
+        return remote_socket
+    cmd = [ssh_bin(), "-o", "ConnectTimeout=10"]
+    extra = os.environ.get("HERDR_TAILSCALE_SSH_OPTIONS")
+    cmd += shlex.split(extra) if extra else ["-o", "BatchMode=yes"]
+    cmd += [ssh_target, 'printf %s "$HOME"']
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return remote_socket
+    home = result.stdout.strip()
+    if result.returncode != 0 or not home.startswith("/"):
+        return remote_socket
+    return home + remote_socket[1:]
+
+
 def cmd_addmachine(args) -> int:
     config = load_config()
 
@@ -524,6 +548,7 @@ def cmd_addmachine(args) -> int:
         host = (peer["dns_name"] if peer and peer["dns_name"] else peer_wanted)
         ssh_target = f"{user}@{host}" if user else host
 
+    remote_socket = resolve_remote_socket(ssh_target, remote_socket)
     local_socket = local_socket_path(label)
 
     # A label collision with a machine we do not own must be reported, never
