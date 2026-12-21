@@ -84,7 +84,10 @@ config directory (`herdr plugin config-dir tailscale` prints the path):
 }
 ```
 
-Environment variables override the config file:
+Environment variables override the config file, but note that plugin
+actions are spawned by the herdr server, so the variables must be present in
+the server process's environment; the config file is the reliable route for
+action invocations. The variables are:
 `HERDR_TAILSCALE_PEER`, `HERDR_TAILSCALE_USER`, `HERDR_TAILSCALE_LABEL`,
 `HERDR_TAILSCALE_REMOTE_SOCKET`, and `HERDR_TAILSCALE_SSH_TARGET` (a full
 `user@host` target that bypasses peer discovery). When no peer is configured
