@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Fake `tailscale` shim for tests ONLY.
+
+It answers `tailscale status --json` with one canned online peer so the
+plugin's discovery path can be exercised without a real tailnet. It does not
+create any tunnel and must never be used outside tests. Peer name and DNS
+name can be overridden with FAKE_TAILSCALE_HOSTNAME / FAKE_TAILSCALE_DNS.
+"""
+import json
+import os
+import sys
+
+if sys.argv[1:3] == ["status", "--json"]:
+    hostname = os.environ.get("FAKE_TAILSCALE_HOSTNAME", "nixos")
+    dns = os.environ.get("FAKE_TAILSCALE_DNS", hostname + ".example.ts.net.")
+    print(json.dumps({
+        "BackendState": "Running",
+        "Self": {"HostName": "laptop", "DNSName": "laptop.example.ts.net.",
+                 "TailscaleIPs": ["100.64.0.1"], "Online": True},
+        "Peer": {
+            "nodekey:fake": {
+                "HostName": hostname,
+                "DNSName": dns,
+                "TailscaleIPs": ["100.64.0.2"],
+                "Online": os.environ.get("FAKE_TAILSCALE_ONLINE", "1") == "1",
+                "OS": "linux",
+            }
+        },
+    }))
+    sys.exit(0)
+print("fake tailscale shim: only `status --json` is supported", file=sys.stderr)
+sys.exit(1)

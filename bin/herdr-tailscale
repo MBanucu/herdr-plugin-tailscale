@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Tailscale transport plugin for herdr socket-only machines.
+
+The herdr core knows only sockets. This plugin owns the transport: it finds a
+tailnet peer, forwards the peer's herdr socket pair (API socket plus derived
+client socket) to a local socket pair over SSH running on the tailnet, keeps
+that bridge alive with a small supervisor, and registers the local pair with
+`herdr machine add --socket ... --plugin tailscale`.
+
+Why SSH and not `tailscale nc`: `tailscale nc` carries TCP/UDP streams only,
+so reaching a unix socket on the peer would require an extra bridge daemon
+running on the peer. OpenSSH forwards unix sockets natively
+(`ssh -L local.sock:remote.sock`), and over the tailnet the SSH connection
+itself is already inside the WireGuard tunnel. The peer therefore needs an
+SSH server (OpenSSH or Tailscale SSH) with stream-local forwarding allowed
+(the OpenSSH default) and a running herdr server; nothing else.
+
+Subcommands:
+  addmachine [peer]   Set up (or repair) the bridge and register the machine.
+  list-peers          List tailnet peers from `tailscale status --json`.
+  status [label]      Show bridge state for registered machines.
+  machine-health      Hook: print a one-line health answer for core.
+  machine-teardown    Hook: stop the bridge when core disables/removes.
+  supervise <label>   Internal: the per-machine bridge supervisor.
+
+Configuration for addmachine, in decreasing precedence: command-line flags
+(when run directly), HERDR_TAILSCALE_* environment variables, then
+config.json in the plugin config directory, then discovery via
+`tailscale status --json`. Plugin actions receive no arguments from herdr,
+so the environment and the config file are the normal inputs there.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PLUGIN_ID = os.environ.get("HERDR_PLUGIN_ID") or "tailscale"
+DEFAULT_REMOTE_SOCKET = "~/.config/herdr/herdr.sock"
+BACKOFF_START = 1.0
+BACKOFF_CAP = 30.0
+
+
+# --------------------------------------------------------------------------
+# Paths and small helpers
+# --------------------------------------------------------------------------
+
+def state_dir() -> Path:
+    env = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    if env:
+        return Path(env)
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "herdr" / "plugins" / PLUGIN_ID
+
+
+def config_dir() -> Path:
+    env = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+    if env:
+        return Path(env)
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "herdr" / "plugins" / PLUGIN_ID
+
+
+def machines_dir() -> Path:
+    env = os.environ.get("HERDR_TAILSCALE_MACHINES_DIR")
+    if env:
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "herdr" / "machines"
+
+
+def local_socket_path(label: str) -> Path:
+    return machines_dir() / label / "herdr.sock"
+
+
+def client_socket_path(api_socket) -> Path:
+    """Derive the client socket exactly like herdr core does."""
+    p = Path(api_socket)
+    stem = p.name
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    return p.parent / (stem + "-client.sock")
+
+
+def sanitize_label(raw: str) -> str:
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip().lower()).strip("-.")
+    return label[:64] or "tailnet-peer"
+
+
+def herdr_bin() -> str:
+    return os.environ.get("HERDR_BIN_PATH") or "herdr"
+
+
+def tailscale_bin() -> str:
+    return os.environ.get("HERDR_TAILSCALE_BIN") or "tailscale"
+
+
+def ssh_bin() -> str:
+    return os.environ.get("HERDR_TAILSCALE_SSH_BIN") or "ssh"
+
+
+def load_config() -> dict:
+    path = config_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def registry_path() -> Path:
+    return state_dir() / "machines.json"
+
+
+def load_registry() -> dict:
+    try:
+        data = json.loads(registry_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_registry(registry: dict) -> None:
+    path = registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(registry, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def status_path(label: str) -> Path:
+    return state_dir() / f"{label}.status.json"
+
+
+def write_status(label: str, status: dict) -> None:
+    path = status_path(label)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(status, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def read_status(label: str) -> dict:
+    try:
+        data = json.loads(status_path(label).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pid_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def pid_is_supervisor(pid, label: str) -> bool:
+    """Guard against pid reuse before signalling a recorded supervisor."""
+    if not pid_alive(pid):
+        return False
+    try:
+        cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode(errors="replace")
+    except OSError:
+        return True  # No /proc (macOS): trust the recorded pid.
+    return "herdr-tailscale" in cmdline and "supervise" in cmdline and label in cmdline
+
+
+def socket_connectable(path) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Tailnet peer discovery
+# --------------------------------------------------------------------------
+
+def tailscale_status() -> dict:
+    """Return parsed `tailscale status --json`, or {} when unavailable."""
+    try:
+        result = subprocess.run(
+            [tailscale_bin(), "status", "--json"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode != 0:
+        return {}
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_peers(status: dict) -> list:
+    peers = []
+    raw = status.get("Peer") or {}
+    if isinstance(raw, dict):
+        entries = raw.values()
+    elif isinstance(raw, list):
+        entries = raw
+    else:
+        entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        dns = (entry.get("DNSName") or "").rstrip(".")
+        peers.append({
+            "hostname": entry.get("HostName") or dns.split(".")[0],
+            "dns_name": dns,
+            "ips": entry.get("TailscaleIPs") or [],
+            "online": bool(entry.get("Online")),
+            "os": entry.get("OS") or "",
+        })
+    peers.sort(key=lambda p: p["hostname"])
+    return peers
+
+
+def find_peer(peers: list, wanted: str):
+    wanted_l = wanted.strip().lower().rstrip(".")
+    for peer in peers:
+        names = {peer["hostname"].lower(), peer["dns_name"].lower(),
+                 peer["dns_name"].split(".")[0].lower()}
+        if wanted_l in names or wanted in peer["ips"]:
+            return peer
+    return None
+
+
+def cmd_list_peers(_args) -> int:
+    status = tailscale_status()
+    if not status:
+        print("tailscale status is unavailable; is tailscaled running and "
+              "are you logged in (`tailscale up`)?", file=sys.stderr)
+        return 1
+    peers = parse_peers(status)
+    if not peers:
+        print("No tailnet peers found.")
+        return 0
+    for peer in peers:
+        state = "online" if peer["online"] else "offline"
+        ips = ", ".join(peer["ips"])
+        print(f"{peer['hostname']}\t{state}\t{peer['dns_name']}\t{ips}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Bridge supervisor
+# --------------------------------------------------------------------------
+
+def build_ssh_command(entry: dict) -> list:
+    local_api = Path(entry["local_socket"])
+    local_client = client_socket_path(local_api)
+    remote_api = entry["remote_socket"]
+    remote_client = str(client_socket_path(remote_api))
+    cmd = [
+        ssh_bin(), "-N",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "StreamLocalBindUnlink=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ConnectTimeout=10",
+    ]
+    # BatchMode keeps a background bridge from hanging on a password prompt;
+    # key auth or Tailscale SSH is expected. Users who need interactive
+    # check-mode auth can override via HERDR_TAILSCALE_SSH_OPTIONS.
+    extra = os.environ.get("HERDR_TAILSCALE_SSH_OPTIONS")
+    if extra:
+        cmd += shlex.split(extra)
+    else:
+        cmd += ["-o", "BatchMode=yes"]
+    cmd += [
+        "-L", f"{local_api}:{remote_api}",
+        "-L", f"{local_client}:{remote_client}",
+        entry["ssh_target"],
+    ]
+    return cmd
+
+
+def cmd_supervise(args) -> int:
+    label = args.label
+    registry = load_registry()
+    entry = registry.get(label)
+    if not entry:
+        print(f"no registry entry for {label}", file=sys.stderr)
+        return 1
+    local_api = Path(entry["local_socket"])
+    local_client = client_socket_path(local_api)
+    local_api.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(local_api.parent, 0o700)
+    except OSError:
+        pass
+
+    child = None
+    stopping = False
+
+    def handle_term(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+        if child is not None and child.poll() is None:
+            child.terminate()
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    restarts = 0
+    backoff = BACKOFF_START
+    last_error = ""
+    while not stopping:
+        # Re-read the registry each round so re-invoking addmachine with new
+        # settings takes effect on the next restart.
+        entry = load_registry().get(label, entry)
+        for path in (local_api, local_client):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        cmd = build_ssh_command(entry)
+        write_status(label, {
+            "label": label, "state": "connecting",
+            "supervisor_pid": os.getpid(), "bridge_pid": None,
+            "peer": entry.get("peer"), "ssh_target": entry.get("ssh_target"),
+            "local_socket": str(local_api), "restarts": restarts,
+            "last_error": last_error, "updated_unix": int(time.time()),
+        })
+        started = time.time()
+        try:
+            child = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            )
+        except OSError as exc:
+            last_error = f"could not start ssh: {exc}"
+            child = None
+        if child is not None:
+            # Give ssh a moment to bind the local sockets or fail fast.
+            deadline = time.time() + 10
+            while time.time() < deadline and child.poll() is None and not stopping:
+                if local_api.exists() and local_client.exists():
+                    break
+                time.sleep(0.1)
+            up = child.poll() is None and local_api.exists()
+            write_status(label, {
+                "label": label, "state": "up" if up else "connecting",
+                "supervisor_pid": os.getpid(), "bridge_pid": child.pid,
+                "peer": entry.get("peer"), "ssh_target": entry.get("ssh_target"),
+                "local_socket": str(local_api), "restarts": restarts,
+                "last_error": last_error, "updated_unix": int(time.time()),
+            })
+            _out, err = child.communicate()
+            if not stopping:
+                tail = (err or "").strip().splitlines()
+                last_error = tail[-1] if tail else f"ssh exited with {child.returncode}"
+            child = None
+        if stopping:
+            break
+        restarts += 1
+        if time.time() - started > 60:
+            backoff = BACKOFF_START  # It stayed up a while; reset backoff.
+        write_status(label, {
+            "label": label, "state": "restarting",
+            "supervisor_pid": os.getpid(), "bridge_pid": None,
+            "peer": entry.get("peer"), "ssh_target": entry.get("ssh_target"),
+            "local_socket": str(local_api), "restarts": restarts,
+            "last_error": last_error, "updated_unix": int(time.time()),
+        })
+        # Sleep in slices so SIGTERM stays responsive.
+        slept = 0.0
+        while slept < backoff and not stopping:
+            time.sleep(min(0.2, backoff - slept))
+            slept += 0.2
+        backoff = min(backoff * 2, BACKOFF_CAP)
+
+    for path in (local_api, local_client):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    write_status(label, {
+        "label": label, "state": "stopped",
+        "supervisor_pid": os.getpid(), "bridge_pid": None,
+        "peer": entry.get("peer"), "ssh_target": entry.get("ssh_target"),
+        "local_socket": str(local_api), "restarts": restarts,
+        "last_error": last_error, "updated_unix": int(time.time()),
+    })
+    return 0
+
+
+def ensure_supervisor(label: str) -> int:
+    status = read_status(label)
+    pid = status.get("supervisor_pid")
+    if pid_is_supervisor(pid, label):
+        return int(pid)
+    log_path = state_dir() / f"{label}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    script = Path(__file__).resolve()
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, str(script), "supervise", label],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=True,
+        )
+    return proc.pid
+
+
+def stop_supervisor(label: str) -> bool:
+    status = read_status(label)
+    pid = status.get("supervisor_pid")
+    if not pid_is_supervisor(pid, label):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.time() + 5
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.1)
+    if pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+    return True
+
+
+# --------------------------------------------------------------------------
+# addmachine
+# --------------------------------------------------------------------------
+
+def catalog_machines() -> list:
+    try:
+        result = subprocess.run(
+            [herdr_bin(), "machine", "list", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        for key in ("machines", "result", "data"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        return []
+    return data if isinstance(data, list) else []
+
+
+def cmd_addmachine(args) -> int:
+    config = load_config()
+
+    def pick(flag_value, env_name, config_key):
+        if flag_value:
+            return flag_value
+        if os.environ.get(env_name):
+            return os.environ[env_name]
+        value = config.get(config_key)
+        return value if isinstance(value, str) and value else None
+
+    peer_wanted = pick(args.peer, "HERDR_TAILSCALE_PEER", "peer")
+    label = pick(args.label, "HERDR_TAILSCALE_LABEL", "label")
+    user = pick(args.user, "HERDR_TAILSCALE_USER", "user")
+    remote_socket = pick(args.remote_socket, "HERDR_TAILSCALE_REMOTE_SOCKET",
+                         "remote_socket") or DEFAULT_REMOTE_SOCKET
+    ssh_target = pick(args.ssh_target, "HERDR_TAILSCALE_SSH_TARGET", "ssh_target")
+
+    peers = parse_peers(tailscale_status())
+    peer = None
+    if peer_wanted:
+        peer = find_peer(peers, peer_wanted)
+        if peer is None and peers:
+            print(f"warning: peer {peer_wanted!r} not in `tailscale status`; "
+                  "using it as a literal SSH host name", file=sys.stderr)
+        elif peer is not None and not peer["online"]:
+            print(f"warning: peer {peer['hostname']} is offline in "
+                  "`tailscale status`; the bridge will keep retrying",
+                  file=sys.stderr)
+    elif not ssh_target:
+        online = [p for p in peers if p["online"]]
+        if len(online) == 1:
+            peer = online[0]
+            peer_wanted = peer["hostname"]
+            print(f"discovered the only online tailnet peer: {peer_wanted}")
+        elif peers:
+            print("several tailnet peers exist; choose one with "
+                  "HERDR_TAILSCALE_PEER=<hostname> (or config.json \"peer\"):")
+            for p in peers:
+                state = "online" if p["online"] else "offline"
+                print(f"  {p['hostname']} ({state}) {p['dns_name']}")
+            return 2
+        else:
+            print("no peer given and `tailscale status --json` returned no "
+                  "peers; set HERDR_TAILSCALE_PEER=<hostname> or "
+                  "HERDR_TAILSCALE_SSH_TARGET=<user@host>", file=sys.stderr)
+            return 2
+
+    if not label:
+        base = (peer["hostname"] if peer else None) or peer_wanted or \
+            (ssh_target.rsplit("@", 1)[-1] if ssh_target else "tailnet-peer")
+        label = sanitize_label(base.split(".")[0])
+    else:
+        label = sanitize_label(label)
+
+    if not ssh_target:
+        host = (peer["dns_name"] if peer and peer["dns_name"] else peer_wanted)
+        ssh_target = f"{user}@{host}" if user else host
+
+    local_socket = local_socket_path(label)
+
+    # A label collision with a machine we do not own must be reported, never
+    # overwritten.
+    existing = None
+    for machine in catalog_machines():
+        if machine.get("label") == label:
+            existing = machine
+            break
+    if existing is not None and existing.get("plugin") != PLUGIN_ID:
+        print(f"label {label!r} is already used by a machine owned by "
+              f"{existing.get('plugin') or 'no plugin'}; pick another label "
+              "with HERDR_TAILSCALE_LABEL", file=sys.stderr)
+        return 1
+
+    registry = load_registry()
+    registry[label] = {
+        "peer": peer_wanted or ssh_target,
+        "ssh_target": ssh_target,
+        "remote_socket": remote_socket,
+        "local_socket": str(local_socket),
+    }
+    save_registry(registry)
+
+    pid = ensure_supervisor(label)
+    # Wait briefly for the forwarded sockets to appear so the user gets a
+    # truthful answer; the supervisor keeps retrying either way.
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if local_socket.exists() and client_socket_path(local_socket).exists():
+            break
+        if not pid_alive(pid):
+            break
+        time.sleep(0.2)
+    bridge_up = local_socket.exists() and socket_connectable(local_socket)
+
+    if existing is None:
+        result = subprocess.run(
+            [herdr_bin(), "machine", "add", "--socket", str(local_socket),
+             "--label", label, "--plugin", PLUGIN_ID],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            print(f"herdr machine add failed: "
+                  f"{(result.stderr or result.stdout).strip()}", file=sys.stderr)
+            return 1
+        print(result.stdout.strip() or f"registered machine {label}")
+    else:
+        print(f"machine {label} already registered to plugin {PLUGIN_ID}; "
+              "bridge repaired in place")
+
+    status = read_status(label)
+    if bridge_up:
+        # A connect probe alone can succeed against a dead peer side, so ask
+        # core whether the machine actually answers.
+        try:
+            check = subprocess.run(
+                [herdr_bin(), "machine", "status", label, "--json"],
+                capture_output=True, text=True, timeout=20)
+            rows = json.loads(check.stdout)
+            if isinstance(rows, dict):
+                rows = rows.get("machines") or rows.get("result") or []
+            bridge_up = any(r.get("status") == "reachable" for r in rows
+                            if isinstance(r, dict))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    if bridge_up:
+        print(f"bridge to {ssh_target} is up; socket pair at {local_socket} "
+              f"and {client_socket_path(local_socket)}")
+    else:
+        detail = status.get("last_error") or "bridge not up yet"
+        print(f"machine {label} registered, but the bridge to {ssh_target} "
+              f"is not answering yet ({detail}); the supervisor keeps "
+              f"retrying with backoff, see {state_dir() / (label + '.log')}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Health and teardown hooks, status
+# --------------------------------------------------------------------------
+
+def hook_label(args) -> str:
+    if getattr(args, "label", None):
+        return sanitize_label(args.label)
+    label = os.environ.get("HERDR_MACHINE_LABEL")
+    if label:
+        return label
+    socket_path = os.environ.get("HERDR_MACHINE_SOCKET_PATH")
+    if socket_path:
+        return Path(socket_path).parent.name
+    return ""
+
+
+def cmd_health(args) -> int:
+    label = hook_label(args)
+    entry = load_registry().get(label)
+    status = read_status(label)
+    socket_path = os.environ.get("HERDR_MACHINE_SOCKET_PATH") or \
+        (entry or {}).get("local_socket")
+    # Core only asks for health when the machine is unreachable, and a bare
+    # connect to the forwarded socket succeeds even when the peer side is
+    # dead (ssh accepts locally, then fails the channel), so never claim
+    # "up" from a connect probe here.
+    if entry is None:
+        print(f"no tailscale bridge is recorded for {label or 'this machine'}; "
+              "re-invoke the addmachine action to set it up")
+        return 0
+    target = (entry or {}).get("ssh_target") or status.get("ssh_target") or label
+    if not pid_is_supervisor(status.get("supervisor_pid"), label):
+        print(f"bridge supervisor for {target} is not running; re-invoke "
+              "the addmachine action to restart it")
+        return 0
+    if status.get("state") == "up" and pid_alive(status.get("bridge_pid")):
+        print(f"ssh bridge to {target} is running but the peer herdr socket "
+              "is not answering; check that the herdr server is running on "
+              "the peer")
+        return 0
+    detail = status.get("last_error") or "ssh bridge is reconnecting"
+    restarts = status.get("restarts") or 0
+    print(f"bridge to {target} is down ({detail}); supervisor is retrying "
+          f"with backoff, {restarts} restart(s) so far")
+    return 0
+
+
+def cmd_teardown(args) -> int:
+    label = hook_label(args)
+    if not label:
+        return 0
+    entry = load_registry().get(label)
+    stopped = stop_supervisor(label)
+    # Remove the socket pair even if the supervisor was already gone.
+    socket_path = os.environ.get("HERDR_MACHINE_SOCKET_PATH") or \
+        (entry or {}).get("local_socket") or str(local_socket_path(label))
+    for path in (Path(socket_path), client_socket_path(socket_path)):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    registry = load_registry()
+    if label in registry:
+        del registry[label]
+        save_registry(registry)
+    print(f"tailscale bridge for {label} "
+          f"{'stopped' if stopped else 'was not running'}; sockets removed")
+    return 0
+
+
+def cmd_status(args) -> int:
+    registry = load_registry()
+    labels = [args.label] if args.label else sorted(registry)
+    if not labels:
+        print("No tailscale machines are registered with this plugin.")
+        return 0
+    for label in labels:
+        entry = registry.get(label, {})
+        status = read_status(label)
+        up = entry.get("local_socket") and socket_connectable(entry["local_socket"])
+        print(f"{label}\t{'up' if up else status.get('state', 'unknown')}\t"
+              f"{entry.get('ssh_target', '-')}\t{entry.get('local_socket', '-')}"
+              + (f"\t{status['last_error']}" if status.get("last_error") and not up else ""))
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="herdr-tailscale", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("addmachine", help="set up the bridge and register the machine")
+    p.add_argument("peer", nargs="?", help="tailnet peer hostname, DNS name, or IP")
+    p.add_argument("--label")
+    p.add_argument("--user", help="SSH user on the peer")
+    p.add_argument("--remote-socket", help="herdr API socket path on the peer")
+    p.add_argument("--ssh-target", help="full SSH target, bypassing peer discovery")
+    p.set_defaults(func=cmd_addmachine)
+
+    p = sub.add_parser("list-peers", help="list tailnet peers")
+    p.set_defaults(func=cmd_list_peers)
+
+    p = sub.add_parser("status", help="show bridge state")
+    p.add_argument("label", nargs="?")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("machine-health", help="health hook for herdr core")
+    p.add_argument("label", nargs="?")
+    p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("machine-teardown", help="teardown hook for herdr core")
+    p.add_argument("label", nargs="?")
+    p.set_defaults(func=cmd_teardown)
+
+    p = sub.add_parser("supervise", help="internal bridge supervisor")
+    p.add_argument("label")
+    p.set_defaults(func=cmd_supervise)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

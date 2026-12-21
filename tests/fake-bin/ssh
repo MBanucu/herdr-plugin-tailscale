@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Fake `ssh` shim for tests ONLY.
+
+It understands just enough of the plugin's invocation —
+`ssh -N -o ... -L local.sock:remote.sock -L local-client.sock:remote-client.sock target` —
+and serves each local unix socket by proxying connections to the remote unix
+socket path on this same machine. That lets the full plugin lifecycle run
+against a real, isolated herdr server socket pair without a tailnet, an SSH
+server, or any network. It provides no encryption or authentication and must
+never be used outside tests.
+
+Set FAKE_SSH_FAIL=1 to make it exit immediately with an error, simulating an
+unreachable peer.
+"""
+import os
+import select
+import socket
+import sys
+import threading
+
+
+def proxy(client, remote_path):
+    try:
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(remote_path)
+    except OSError:
+        client.close()
+        return
+    sockets = [client, upstream]
+    try:
+        while True:
+            readable, _, _ = select.select(sockets, [], [], 30)
+            if not readable:
+                break
+            for sock in readable:
+                data = sock.recv(65536)
+                if not data:
+                    raise ConnectionError
+                (upstream if sock is client else client).sendall(data)
+    except (OSError, ConnectionError):
+        pass
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def serve(local_path, remote_path):
+    try:
+        os.unlink(local_path)
+    except OSError:
+        pass
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(local_path)
+    os.chmod(local_path, 0o600)
+    listener.listen(16)
+    while True:
+        client, _ = listener.accept()
+        threading.Thread(target=proxy, args=(client, remote_path),
+                         daemon=True).start()
+
+
+def main():
+    if os.environ.get("FAKE_SSH_FAIL") == "1":
+        print("ssh: connect to host fake port 22: Connection refused",
+              file=sys.stderr)
+        return 255
+    forwards = []
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "-L" and i + 1 < len(args):
+            local, _, remote = args[i + 1].partition(":")
+            forwards.append((local, remote))
+            i += 2
+        elif args[i] == "-o":
+            i += 2
+        else:
+            i += 1
+    if not forwards:
+        print("fake ssh shim: no -L forwards given", file=sys.stderr)
+        return 255
+    for local, remote in forwards[1:]:
+        threading.Thread(target=serve, args=(local, remote), daemon=True).start()
+    serve(*forwards[0])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
