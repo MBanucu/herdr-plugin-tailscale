@@ -3,7 +3,7 @@ name = "Tailscale machine transport"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
 description = "Adds a tailnet peer as a herdr machine by forwarding its herdr socket pair over SSH on the tailnet, with a supervised bridge, health answers, and teardown on remove."
-platforms = ["linux", "macos"]
+platforms = ["linux", "macos", "android"]
 
 [[actions]]
 id = "addmachine"
