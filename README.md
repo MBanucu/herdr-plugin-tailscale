@@ -133,7 +133,12 @@ which defaults to `~/.config/herdr/herdr.sock` and its derived client
 socket and can be overridden with `--api-socket` and `--client-socket`.
 The token can also be supplied through the
 `HERDR_TAILSCALE_DIALOUT_TOKEN` environment variable, although the
-owner-only token file is the recommended route. The helper is a plain
+owner-only token file is the recommended route. A remote side that can
+only reach the tailnet through an egress proxy can pass `--proxy` with an
+HTTP CONNECT proxy URL, or set `HERDR_TAILSCALE_DIALOUT_PROXY`; the proxy
+is opt-in so a stray `HTTPS_PROXY` never silently reroutes the bridge,
+`PROXY_CONNECT_PORT` overrides the proxy port, and the proxy URL, which
+may carry credentials, is never logged. The helper is a plain
 Python 3 script with no dependencies beyond the standard library, and it
 is meant to run under whatever supervision the remote side already has,
 such as a systemd user service, a tmux or herdr pane, or a shell loop; it

@@ -25,6 +25,7 @@ HERDR_TAILSCALE_HELPER_API_SOCKET environment variable.
 """
 
 import argparse
+import base64
 import json
 import os
 import select
@@ -33,6 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 ROLES = ("api", "client")
 HANDSHAKE_TIMEOUT = 10.0
@@ -49,9 +51,9 @@ def client_socket_path(api_socket) -> Path:
     return p.parent / (stem + "-client.sock")
 
 
-def read_line(sock, limit=4096):
+def read_line(sock, limit=4096, initial=b""):
     """Read one newline-terminated line; return (line, leftover_bytes)."""
-    buffer = bytearray()
+    buffer = bytearray(initial)
     while b"\n" not in buffer:
         if len(buffer) > limit:
             raise ValueError("handshake line too long")
@@ -101,12 +103,60 @@ def splice_sockets(left, right, left_leftover=b"", right_leftover=b"",
                 pass
 
 
+
+def connect_bridge(host, port, proxy=None, timeout=HANDSHAKE_TIMEOUT):
+    """Connect to the listener, optionally through an HTTP CONNECT proxy.
+
+    Some remote sides, such as a client-only tailnet node behind an egress
+    proxy, can only reach the tailnet through an HTTP CONNECT tunnel. The
+    proxy is opt-in through --proxy or HERDR_TAILSCALE_DIALOUT_PROXY so a
+    stray HTTPS_PROXY in the environment never silently reroutes the
+    bridge. Returns (socket, leftover_bytes); the proxy URL, which may
+    carry credentials, is never logged.
+    """
+    if not proxy:
+        return socket.create_connection((host, port), timeout=timeout), b""
+    parsed = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    if not parsed.hostname:
+        raise ValueError("proxy must look like http://[user:pass@]host:port")
+    proxy_port = parsed.port or 3128
+    override = os.environ.get("PROXY_CONNECT_PORT")
+    if override:
+        proxy_port = int(override)
+    sock = socket.create_connection((parsed.hostname, proxy_port),
+                                    timeout=timeout)
+    try:
+        lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
+        if parsed.username:
+            cred = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}"
+            lines.append("Proxy-Authorization: Basic "
+                         + base64.b64encode(cred.encode()).decode())
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        buffer = b""
+        while b"\r\n\r\n" not in buffer:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("proxy closed during CONNECT")
+            buffer += chunk
+            if len(buffer) > 65536:
+                raise ConnectionError("proxy CONNECT response too large")
+        status = buffer.split(b"\r\n", 1)[0]
+        if b" 200 " not in status:
+            raise ConnectionError(
+                f"proxy CONNECT to {host}:{port} failed: "
+                f"{status.decode('utf-8', 'replace')}")
+        return sock, buffer.split(b"\r\n\r\n", 1)[1]
+    except BaseException:
+        sock.close()
+        raise
+
+
 class AuthRejected(Exception):
     """The listener refused our token; retrying with it cannot succeed."""
 
 
 class Helper:
-    def __init__(self, host, port, token, sockets_by_role, pool=4):
+    def __init__(self, host, port, token, sockets_by_role, pool=4, proxy=None):
         if not token:
             raise ValueError("a dial-out token is required; there is no "
                              "unauthenticated mode")
@@ -115,6 +165,7 @@ class Helper:
         self.token = token
         self.sockets_by_role = sockets_by_role
         self.pool = max(1, pool)
+        self.proxy = proxy
         self.stop_event = threading.Event()
         self.auth_rejected = threading.Event()
         self._lock = threading.Lock()
@@ -164,13 +215,14 @@ class Helper:
                 backoff = min(backoff * 2, BACKOFF_CAP)
 
     def _one_connection(self, role) -> None:
-        bridge = socket.create_connection((self.host, self.port),
-                                          timeout=HANDSHAKE_TIMEOUT)
+        bridge, proxy_leftover = connect_bridge(
+            self.host, self.port, proxy=self.proxy,
+            timeout=HANDSHAKE_TIMEOUT)
         try:
             bridge.settimeout(HANDSHAKE_TIMEOUT)
             hello = json.dumps({"token": self.token, "role": role})
             bridge.sendall(hello.encode() + b"\n")
-            line, leftover = read_line(bridge)
+            line, leftover = read_line(bridge, initial=proxy_leftover)
             reply = json.loads(line.decode("utf-8", "replace"))
             if not isinstance(reply, dict) or reply.get("status") != "ready":
                 raise AuthRejected()
@@ -236,6 +288,13 @@ def main(argv=None) -> int:
     parser.add_argument("--client-socket",
                         help="this machine's herdr client socket "
                              "(default: derived from the API socket)")
+    parser.add_argument("--proxy",
+                        default=os.environ.get(
+                            "HERDR_TAILSCALE_DIALOUT_PROXY"),
+                        help="HTTP CONNECT proxy URL for reaching the "
+                             "listener, for remote sides that can only "
+                             "reach the tailnet through an egress proxy; "
+                             "PROXY_CONNECT_PORT overrides its port")
     parser.add_argument("--pool", type=int, default=4,
                         help="idle bridge connections kept ready per socket "
                              "(default 4)")
@@ -263,7 +322,7 @@ def main(argv=None) -> int:
         if args.client_socket else client_socket_path(api_socket)
     helper = Helper(host, port, token,
                     {"api": api_socket, "client": client_socket},
-                    pool=args.pool)
+                    pool=args.pool, proxy=args.proxy)
     return helper.run()
 
 

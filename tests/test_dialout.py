@@ -318,5 +318,91 @@ class DialoutLifecycleTest(unittest.TestCase):
         self.assertIn("rejected the token", helper.stderr)
 
 
+class ProxyConnectTest(unittest.TestCase):
+    """The helper can reach the listener through an HTTP CONNECT proxy."""
+
+    def test_connect_bridge_through_proxy(self):
+        helper_spec = importlib.util.spec_from_loader("dialout_helper",
+                                                      loader=None)
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper.__dict__["__file__"] = str(HELPER)
+        exec(compile(HELPER.read_text(), str(HELPER), "exec"),
+             helper.__dict__)
+
+        # Echo target standing in for the listener.
+        target = socket.socket()
+        target.bind(("127.0.0.1", 0))
+        target.listen(1)
+        target_port = target.getsockname()[1]
+
+        def serve_target():
+            conn, _ = target.accept()
+            data = conn.recv(4096)
+            conn.sendall(b"echo:" + data)
+            conn.close()
+            target.close()
+
+        # Fake CONNECT proxy: parses the request, dials the target, splices.
+        proxy = socket.socket()
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(1)
+        proxy_port = proxy.getsockname()[1]
+        seen = {}
+
+        def serve_proxy():
+            conn, _ = proxy.accept()
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += conn.recv(4096)
+            seen["request"] = request.decode()
+            upstream = socket.create_connection(("127.0.0.1", target_port))
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            helper.splice_sockets(conn, upstream)
+            proxy.close()
+
+        threads = [threading.Thread(target=serve_target, daemon=True),
+                   threading.Thread(target=serve_proxy, daemon=True)]
+        for thread in threads:
+            thread.start()
+        sock, leftover = helper.connect_bridge(
+            "100.103.74.100", target_port,
+            proxy=f"http://user:pass@127.0.0.1:{proxy_port}")
+        self.assertEqual(leftover, b"")
+        sock.sendall(b"ping")
+        self.assertEqual(sock.recv(4096), b"echo:ping")
+        sock.close()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertIn(f"CONNECT 100.103.74.100:{target_port}", seen["request"])
+        self.assertIn("Proxy-Authorization: Basic ", seen["request"])
+
+    def test_connect_bridge_proxy_refusal(self):
+        helper_spec = importlib.util.spec_from_loader("dialout_helper2",
+                                                      loader=None)
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper.__dict__["__file__"] = str(HELPER)
+        exec(compile(HELPER.read_text(), str(HELPER), "exec"),
+             helper.__dict__)
+        proxy = socket.socket()
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(1)
+        proxy_port = proxy.getsockname()[1]
+
+        def refuse():
+            conn, _ = proxy.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            conn.close()
+            proxy.close()
+
+        thread = threading.Thread(target=refuse, daemon=True)
+        thread.start()
+        with self.assertRaises(ConnectionError):
+            helper.connect_bridge(
+                "100.103.74.100", 47831,
+                proxy=f"http://127.0.0.1:{proxy_port}")
+        thread.join(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()
