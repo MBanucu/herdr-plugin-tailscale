@@ -1,14 +1,14 @@
 id = "tailscale"
 name = "Tailscale machine transport"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "Adds a tailnet peer as a herdr machine by forwarding its herdr socket pair over SSH on the tailnet, with a supervised bridge, health answers, and teardown on remove."
+description = "Adds a tailnet peer as a herdr machine, either by forwarding its herdr socket pair over SSH on the tailnet or, in dial-out mode, by listening for the remote helper to dial in with a mandatory token, with a supervised bridge, health answers, and teardown on remove."
 platforms = ["linux", "macos", "android"]
 
 [[actions]]
 id = "addmachine"
 title = "Add a tailnet peer as a herdr machine"
-description = "Discovers the peer via tailscale status, starts the supervised SSH socket-forward bridge, and registers the machine. Set HERDR_TAILSCALE_PEER or config.json when several peers exist."
+description = "Discovers the peer via tailscale status, starts the supervised SSH socket-forward bridge, and registers the machine. Set HERDR_TAILSCALE_PEER or config.json when several peers exist. With mode dialout in config.json it instead starts the authenticated dial-out listener for a peer that accepts no inbound connections."
 command = ["python3", "bin/herdr-tailscale", "addmachine"]
 
 [[actions]]

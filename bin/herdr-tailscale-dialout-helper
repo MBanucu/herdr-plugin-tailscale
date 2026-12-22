@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Dial-out helper for the herdr Tailscale transport plugin.
+
+Run this on the remote side, on a machine that accepts no inbound
+connections. It dials out over the tailnet to the plugin's listener on the
+client machine, authenticates with the shared token that `addmachine`
+generated and showed once, and splices each bridge connection to this
+machine's herdr API socket or client socket. It keeps a small pool of idle
+authenticated connections per socket ready, so a connection arriving on the
+client side is spliced immediately, and it reconnects with backoff whenever
+the listener or the network goes away.
+
+The token is mandatory and there is no unauthenticated mode: access to the
+herdr socket pair is full control of every pane, so treat the token file
+like a private key and keep it owner-only.
+
+Example:
+  herdr-tailscale-dialout-helper --connect nixos.example.ts.net:47831 \
+      --token-file ~/.config/herdr/dialout-token
+
+The token can also come from HERDR_TAILSCALE_DIALOUT_TOKEN. The herdr socket
+defaults to ~/.config/herdr/herdr.sock (client socket derived from it) and
+can be overridden with --api-socket / --client-socket or the
+HERDR_TAILSCALE_HELPER_API_SOCKET environment variable.
+"""
+
+import argparse
+import json
+import os
+import select
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROLES = ("api", "client")
+HANDSHAKE_TIMEOUT = 10.0
+BACKOFF_START = 1.0
+BACKOFF_CAP = 30.0
+
+
+def client_socket_path(api_socket) -> Path:
+    """Derive the client socket exactly like herdr core does."""
+    p = Path(api_socket)
+    stem = p.name
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    return p.parent / (stem + "-client.sock")
+
+
+def read_line(sock, limit=4096):
+    """Read one newline-terminated line; return (line, leftover_bytes)."""
+    buffer = bytearray()
+    while b"\n" not in buffer:
+        if len(buffer) > limit:
+            raise ValueError("handshake line too long")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("connection closed during handshake")
+        buffer += chunk
+    line, _, leftover = bytes(buffer).partition(b"\n")
+    return line, leftover
+
+
+def splice_sockets(left, right, left_leftover=b"", right_leftover=b"",
+                   stop_event=None) -> None:
+    """Splice two connected sockets until both directions reach EOF."""
+    peers = {left: right, right: left}
+    open_sources = {left, right}
+    try:
+        for source, data in ((left, left_leftover), (right, right_leftover)):
+            if data:
+                peers[source].sendall(data)
+        while open_sources:
+            if stop_event is not None and stop_event.is_set():
+                break
+            readable, _, _ = select.select(list(open_sources), [], [], 1.0)
+            for source in readable:
+                try:
+                    data = source.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if data:
+                    peers[source].sendall(data)
+                else:
+                    open_sources.discard(source)
+                    try:
+                        peers[source].shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        for sock in (left, right):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class AuthRejected(Exception):
+    """The listener refused our token; retrying with it cannot succeed."""
+
+
+class Helper:
+    def __init__(self, host, port, token, sockets_by_role, pool=4):
+        if not token:
+            raise ValueError("a dial-out token is required; there is no "
+                             "unauthenticated mode")
+        self.host = host
+        self.port = port
+        self.token = token
+        self.sockets_by_role = sockets_by_role
+        self.pool = max(1, pool)
+        self.stop_event = threading.Event()
+        self.auth_rejected = threading.Event()
+        self._lock = threading.Lock()
+        self.connected = 0
+
+    def log(self, message) -> None:
+        print(f"herdr-tailscale-dialout-helper: {message}",
+              file=sys.stderr, flush=True)
+
+    def run(self) -> int:
+        threads = []
+        for role in ROLES:
+            for _ in range(self.pool):
+                thread = threading.Thread(target=self._pool_loop, args=(role,),
+                                          daemon=True)
+                thread.start()
+                threads.append(thread)
+        try:
+            while not self.stop_event.is_set() and \
+                    not self.auth_rejected.is_set():
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            self.stop_event.set()
+        if self.auth_rejected.is_set():
+            self.log("the listener rejected the token; check that the token "
+                     "matches the one addmachine showed, or rotate it with "
+                     "addmachine --rotate-token and update this side")
+            return 1
+        return 0
+
+    def _pool_loop(self, role) -> None:
+        backoff = BACKOFF_START
+        while not self.stop_event.is_set() and not self.auth_rejected.is_set():
+            started = time.time()
+            try:
+                self._one_connection(role)
+                backoff = BACKOFF_START
+            except AuthRejected:
+                self.auth_rejected.set()
+                return
+            except (OSError, ValueError, ConnectionError) as exc:
+                if time.time() - started > 60:
+                    backoff = BACKOFF_START
+                self.log(f"{role} bridge connection failed ({exc}); "
+                         f"retrying in {backoff:.0f}s")
+                self.stop_event.wait(backoff)
+                backoff = min(backoff * 2, BACKOFF_CAP)
+
+    def _one_connection(self, role) -> None:
+        bridge = socket.create_connection((self.host, self.port),
+                                          timeout=HANDSHAKE_TIMEOUT)
+        try:
+            bridge.settimeout(HANDSHAKE_TIMEOUT)
+            hello = json.dumps({"token": self.token, "role": role})
+            bridge.sendall(hello.encode() + b"\n")
+            line, leftover = read_line(bridge)
+            reply = json.loads(line.decode("utf-8", "replace"))
+            if not isinstance(reply, dict) or reply.get("status") != "ready":
+                raise AuthRejected()
+            bridge.settimeout(None)
+            try:
+                bridge.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+            with self._lock:
+                self.connected += 1
+                count = self.connected
+            self.log(f"{role} bridge connection ready "
+                     f"({count} pooled connection(s) up)")
+            try:
+                line, leftover = read_line(bridge)
+                go = json.loads(line.decode("utf-8", "replace"))
+                if not isinstance(go, dict) or go.get("status") != "go":
+                    raise ConnectionError("unexpected listener message")
+            finally:
+                with self._lock:
+                    self.connected -= 1
+            local = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                local.connect(str(self.sockets_by_role[role]))
+            except OSError as exc:
+                local.close()
+                raise ConnectionError(
+                    f"cannot connect to the local herdr {role} socket "
+                    f"{self.sockets_by_role[role]} ({exc}); is the herdr "
+                    "server running here?") from exc
+            # Tell the listener this pooled connection really spliced, so it
+            # can drop and replace one that never gets this far.
+            bridge.sendall(b'{"status": "spliced"}\n')
+            splice_sockets(bridge, local, left_leftover=leftover,
+                           stop_event=self.stop_event)
+        finally:
+            try:
+                bridge.close()
+            except OSError:
+                pass
+
+
+def parse_connect(value: str):
+    host, sep, port = value.rpartition(":")
+    if not sep or not host:
+        raise ValueError("--connect must look like host:port")
+    return host.strip("[]"), int(port)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="herdr-tailscale-dialout-helper", description=__doc__)
+    parser.add_argument("--connect", required=True,
+                        help="listener address on the client machine, "
+                             "host:port, reachable over the tailnet")
+    parser.add_argument("--token-file",
+                        help="file containing the token addmachine showed")
+    parser.add_argument("--api-socket",
+                        default=os.environ.get(
+                            "HERDR_TAILSCALE_HELPER_API_SOCKET")
+                        or "~/.config/herdr/herdr.sock",
+                        help="this machine's herdr API socket")
+    parser.add_argument("--client-socket",
+                        help="this machine's herdr client socket "
+                             "(default: derived from the API socket)")
+    parser.add_argument("--pool", type=int, default=4,
+                        help="idle bridge connections kept ready per socket "
+                             "(default 4)")
+    args = parser.parse_args(argv)
+
+    token = os.environ.get("HERDR_TAILSCALE_DIALOUT_TOKEN") or ""
+    if args.token_file:
+        try:
+            token = Path(args.token_file).expanduser().read_text().strip()
+        except OSError as exc:
+            print(f"cannot read token file: {exc}", file=sys.stderr)
+            return 2
+    if not token:
+        print("a token is required: pass --token-file or set "
+              "HERDR_TAILSCALE_DIALOUT_TOKEN; there is no unauthenticated "
+              "mode", file=sys.stderr)
+        return 2
+    try:
+        host, port = parse_connect(args.connect)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    api_socket = Path(args.api_socket).expanduser()
+    client_socket = Path(args.client_socket).expanduser() \
+        if args.client_socket else client_socket_path(api_socket)
+    helper = Helper(host, port, token,
+                    {"api": api_socket, "client": client_socket},
+                    pool=args.pool)
+    return helper.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
